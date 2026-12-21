@@ -12,7 +12,7 @@ from typing import List, Protocol, Set, TypeVar
 
 from app.agents.agent2_plan.schemas import REFERAT_SECTIONS, Agent2Plan, Deliverable
 
-MAX_DELIVERABLES = 3  # больше файлов — просим модель объединить информацию
+MAX_DELIVERABLES = 1  # как в промпте A2: один документ — аналитический реферат
 
 
 class _HasId(Protocol):
@@ -76,6 +76,11 @@ def repair_plan(plan: Agent2Plan) -> List[str]:
     """
     warnings: List[str] = []
     plan.deliverables = _keep_first_of_each_id(plan.deliverables, set(), "файла", warnings)
+    for deliverable in plan.deliverables:
+        for task in deliverable.compute_tasks:
+            if task.external_apis:  # внешние API не исполняются (см. A3), поэтому не обещаем их использование
+                warnings.append(f"Задание '{task.id}': внешние API не поддерживаются, {task.external_apis} убраны.")
+                task.external_apis = []
 
     task_ids: Set[str] = set()  # id заданий и артефактов должны быть уникальны во всём плане
     artifact_ids: Set[str] = set()

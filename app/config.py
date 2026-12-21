@@ -2,19 +2,28 @@
 from pydantic import Field, AliasChoices
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import logging
-import sys
 
 class Settings(BaseSettings):
-    LLM_PROVIDER: str = "gemini" 
-    
     GEMINI_API_KEY: str = Field(
         default="mock_key", 
         validation_alias=AliasChoices("GEMINI_API_KEY", "GOOGLE_API_KEY")
     )
-    
-    GEMINI_MODEL: str = "gemini-1.5-flash"
-    MAX_QA_LOOPS: int = 2 
-    MAX_OUTPUT_TOKENS: int = 1024 
+    GEMINI_BASE_URL: str = ""
+    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
+    MAX_QA_LOOPS: int = 2
+    MAX_OUTPUT_TOKENS: int = 8192
+    OUTPUT_DIR: str = "outputs"
+
+    # Доступ к API (BUG-01). Ключи через запятую: каждый ключ = отдельный пользователь.
+    API_KEYS: str = ""
+    AUTH_DISABLED: bool = False  # только для локальной разработки!
+
+    # Нагрузка и хранение статусов (BUG-08, BUG-09)
+    MAX_ACTIVE_JOBS_PER_USER: int = 2
+    MAX_ACTIVE_JOBS_TOTAL: int = 10
+    START_RATE_LIMIT_PER_MINUTE: int = 10
+    JOB_TIMEOUT_SECONDS: int = 600
+    STATUS_TTL_SECONDS: int = 86400  # через сутки статус, чекпоинт и файлы проекта удаляются
 
     # Полная конфигурация с защитой от пустых строк
     model_config = SettingsConfigDict(
@@ -27,16 +36,6 @@ class Settings(BaseSettings):
 settings = Settings()
 
 
-# Настройка единого формата логов для всей команды
-logging.basicConfig(
-    level=logging.INFO, # Во время разработки можно поменять на DEBUG
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[
-        logging.StreamHandler(sys.stdout), # Вывод в консоль uvicorn
-        logging.FileHandler("app.log", encoding="utf-8") # Дублирование в файл для дебага
-    ]
-)
 
-# Функция для получения логгера в файлы агентов
 def get_logger(name: str) -> logging.Logger:
     return logging.getLogger(name)

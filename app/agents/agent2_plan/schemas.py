@@ -1,17 +1,18 @@
 """
 ### Схемы данных Агента 2 («Архитектор»)
 
-* `ProjectPassport` — что А2 читает из `state.project_passport` (пишет А1).
+* `PassportSchema` — импортируется из единого контракта `app.core.state` (пишет А1).
 * `Agent2Plan` — что А2 пишет в `state.task_specifications` (читают А3, А4, А5).
 
 План устроен как дерево: каждый итоговый документ (`Deliverable`) содержит
 ТЗ для А3 (`compute_tasks`) и ТЗ для А4 (`document`).
-Схемы лежат рядом с агентом, чтобы не конфликтовать в Git с общим `app/schemas.py`.
 """
 
-from typing import Dict, List, Literal, Optional
+from typing import Dict, List, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+from app.core.state import PassportSchema
 
 # --------------------------------------------------------------------------- #
 # Формат аналитического реферата (согласован с руководителем)
@@ -31,7 +32,7 @@ REFERAT_SECTIONS: Dict[str, str] = {
 # Вход: паспорт проекта от Агента 1
 # --------------------------------------------------------------------------- #
 
-# Поля, которые А2 просит добавить в паспорт А1 (пока А1 их не выдаёт).
+# Поля, которые А2 ожидает в паспорте А1.
 # Ключ — имя поля, значение — зачем оно нужно Агенту 2.
 REQUESTED_PASSPORT_FIELDS: Dict[str, str] = {
     "topic": "тема реферата (раздел intro)",
@@ -40,18 +41,8 @@ REQUESTED_PASSPORT_FIELDS: Dict[str, str] = {
     "numeric_data_summary": "какие числовые данные есть у пользователя (задания для А3)",
 }
 
-
-class ProjectPassport(BaseModel):
-    """Паспорт проекта. Первые три поля гарантирует А1, остальные А2 запросил у А1."""
-
-    content_type: str = "general"
-    domain: str = ""
-    key_entities: List[str] = Field(default_factory=list)
-
-    topic: Optional[str] = None
-    research_questions: List[str] = Field(default_factory=list)
-    sources: List[str] = Field(default_factory=list)
-    numeric_data_summary: Optional[str] = None
+# Алиас для обратной совместимости импортов в тестах
+ProjectPassport = PassportSchema
 
 
 # --------------------------------------------------------------------------- #
@@ -60,13 +51,20 @@ class ProjectPassport(BaseModel):
 
 
 class Artifact(BaseModel):
-    """Результат работы А3: таблица, график или набор метрик."""
+    """Результат работы А3. Форматы строго соответствуют реализованным экспортерам."""
 
-    id: str = Field(description="Уникальный во всём плане id, snake_case латиницей, например 'chart_market_share'")
+    id: str = Field(description="Уникальный во всём плане id, snake_case латиницей")
     kind: Literal["table", "chart", "metrics"]
     format: Literal["xlsx", "csv", "png", "svg", "json"]
-    title: str = Field(description="Подпись в документе, например 'Доли рынка по источникам'")
+    title: str = Field(description="Подпись в документе")
     description: str = Field(description="Что именно должно быть в таблице или на графике")
+
+    @model_validator(mode="after")
+    def validate_kind_format(self):
+        allowed = {"table": {"csv", "xlsx"}, "chart": {"png", "svg"}, "metrics": {"json"}}
+        if self.format not in allowed[self.kind]:
+            raise ValueError(f"Формат {self.format!r} несовместим с типом {self.kind!r}")
+        return self
 
 
 class ComputeTask(BaseModel):
@@ -74,10 +72,15 @@ class ComputeTask(BaseModel):
 
     id: str
     goal: str = Field(description="Что нужно посчитать или построить")
-    inputs: List[str] = Field(description="Какие данные использовать: фрагменты raw_input или сущности паспорта")
+    inputs: List[str] = Field(
+        description="Какие данные использовать: названия таблиц/колонок SQLite из паспорта, фрагменты raw_input или сущности паспорта"
+    )
     method: str = Field(description="Формулы и алгоритм: проценты, средние, темпы роста, доли и т.п.")
     outputs: List[Artifact]
-    external_apis: List[str] = Field(default_factory=list)
+    external_apis: List[str] = Field(
+        default_factory=list,
+        description="НЕ поддерживается в текущей версии: всегда оставляй пустым. Используются только данные проекта",
+    )
     acceptance_criteria: List[str] = Field(description="Проверяемые критерии готовности")
 
 
@@ -107,7 +110,9 @@ class Deliverable(BaseModel):
 
     id: str
     title: str
-    format: Literal["pdf", "html", "md"]
+    format: Literal["md", "pdf"] = Field(
+        default="md", description="md — всегда создаётся; pdf — дополнительно создаётся PDF из того же текста"
+    )
     document: DocumentSpec
     compute_tasks: List[ComputeTask] = Field(default_factory=list)
 

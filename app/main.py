@@ -1,185 +1,142 @@
-# Инициализация FastAPI и сборка LangGraph
-import logging
+from __future__ import annotations
+
+import hmac
 import uuid
-from typing import Literal
-from fastapi import FastAPI, BackgroundTasks, HTTPException, status, Path
+from typing import Annotated, Optional
+
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from langgraph.graph import StateGraph, END
-from langgraph.checkpoint.memory import MemorySaver
 
-# Импорты вашей бизнес-логики и конфигурации
-from app.core.state import ProjectState 
-from app.agents.agent1_ingest.logic import run_agent_1
-from app.agents.agent2_plan.logic import run_agent_2
-from app.agents.agent3_compute.logic import run_agent_3
-from app.agents.agent4_generate.logic import run_agent_4
-from app.agents.agent5_qa.logic import run_agent_5
+from app.agents.pipeline import (
+    check_user_quotas,
+    create_initial_state,
+    execute_pipeline,
+    get_pipeline_status_view,
+    is_job_owned_by,
+    register_job,
+)
 from app.config import settings
-
-# Настройка логирования по стандарту production (12-factor app)
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[logging.StreamHandler()]
-)
-logger = logging.getLogger("multi_agent_pipeline")
-
-app = FastAPI(
-    title="Scalable Multi-Agent Pipeline",
-    description="Production-ready asynchronous LangGraph pipeline powered by FastAPI",
-    version="1.0.0"
+from app.services.storage import (
+    MAX_PROJECT_UPLOAD_BYTES,
+    StorageError,
+    cleanup_expired_projects,
+    resolve_output_file,
+    save_uploaded_files,
 )
 
-# Использование встроенного чекпоинтера для потокобезопасного хранения состояния
-memory = MemorySaver()
+app = FastAPI(title="Aaa Agents Pipeline", version="2.0.0")
 
 
-def qa_routing(state: ProjectState) -> Literal["agent_3", "__end__"]:
-    """
-    Определяет следующий шаг графа на основе статуса проверки качества (QA).
-    """
-    if state.status == "RETRY" and state.loop_count < settings.MAX_QA_LOOPS:
-        logger.info(f"QA Loop Count: {state.loop_count}. Sending back to agent_3 for retry.")
-        return "agent_3"
-    
-    logger.info("QA verification passed or max loops reached. Finalizing pipeline.")
-    return END  # Мапится на "__end__" под капотом LangGraph
+class ResumeRequest(BaseModel):
+    answer: str = Field(..., min_length=1, max_length=5000)
 
 
-# --- ИНИЦИАЛИЗАЦИЯ И СБОРКА ГРАФА ---
-workflow = StateGraph(ProjectState)
-
-# Регистрация узлов
-workflow.add_node("agent_1", run_agent_1)
-workflow.add_node("agent_2", run_agent_2)
-workflow.add_node("agent_3", run_agent_3)
-workflow.add_node("agent_4", run_agent_4)
-workflow.add_node("agent_5", run_agent_5)
-
-# Определение связей (Линейный старт -> Fan-out/Fan-in)
-workflow.set_entry_point("agent_1")
-workflow.add_edge("agent_1", "agent_2")
-
-# Параллельное ветвление (Fan-out)
-workflow.add_edge("agent_2", "agent_3")
-workflow.add_edge("agent_2", "agent_4")
-
-# Слияние потоков в один узел (Fan-in)
-workflow.add_edge("agent_3", "agent_5")
-workflow.add_edge("agent_4", "agent_5")
-
-# Условные переходы
-workflow.add_conditional_edges(
-    "agent_5",
-    qa_routing,
-    {
-        "agent_3": "agent_3",
-        "__end__": END
-    }
-)
-
-# Компиляция графа с поддержкой персистентности (чекпоинтами)
-agent_pipeline = workflow.compile(checkpointer=memory)
+def require_user(x_api_key: Annotated[Optional[str], Header()] = None) -> str:
+    if settings.AUTH_DISABLED:
+        return "anonymous"
+    valid_keys = [k.strip() for k in settings.API_KEYS.split(",") if k.strip()]
+    if not x_api_key or not any(hmac.compare_digest(x_api_key, k) for k in valid_keys):
+        raise HTTPException(status_code=401, detail="Неверный или отсутствующий X-API-Key.")
+    return x_api_key[:12]
 
 
-# --- DTO / СХЕМЫ ВАЛИДАЦИИ ДАННЫХ ---
-
-class PipelineInput(BaseModel):
-    task: str = Field(
-        ..., 
-        min_length=5, 
-        max_length=5000, 
-        description="Текст или описание задачи для обработки пайплайном агентов"
-    )
-
-class PipelineResponse(BaseModel):
-    project_id: uuid.UUID = Field(..., description="Уникальный идентификатор запущенной сессии")
-    status: str = Field(default="processing", description="Текущий статус создания задачи")
+@app.get("/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
 
 
-# --- API СЛОЙ ---
+@app.post("/api/v1/pipeline/start")
+async def start_pipeline(
+    background_tasks: BackgroundTasks,
+    task: Annotated[str, Form()] = "",
+    files: Annotated[Optional[list[UploadFile]], File()] = None,
+    owner: str = Depends(require_user),
+) -> dict[str, str]:
+    clean_task = task.strip()
+    valid_files = [f for f in (files or []) if f.filename and f.filename.strip()]
+    if not clean_task and not valid_files:
+        raise HTTPException(status_code=400, detail="Передайте текст задачи или хотя бы один файл.")
 
-@app.post(
-    "/api/v1/pipeline/start", 
-    response_model=PipelineResponse, 
-    status_code=status.HTTP_202_ACCEPTED,
-    summary="Запустить пайплайн агентов",
-    tags=["Pipeline"]
-)
-async def start_pipeline(payload: PipelineInput, background_tasks: BackgroundTasks):
-    """
-    Инициализирует и асинхронно запускает многоагентный граф LangGraph.
-    Возвращает `project_id` для последующего отслеживания состояния.
-    """
-    project_id = uuid.uuid4()
-    logger.info(f"Received request to start pipeline. Generated Project ID: {project_id}")
-    
-    async def run_graph_async(thread_id: str, task_text: str):
-        config = {"configurable": {"thread_id": thread_id}}
-        
-        try:
-            # 1. Инстанцируем стейт для валидации входящих данных
-            validated_state = ProjectState(
-                task=task_text,
-                status="START",
-                loop_count=0
-            )
-            
-            # 2. ИСПРАВЛЕНО: Извлекаем словарь (dict) для безопасной передачи в ainvoke
-            # Поддерживает как Pydantic v2 (model_dump), так и v1 (dict)
-            if hasattr(validated_state, "model_dump"):
-                initial_payload = validated_state.model_dump()
-            else:
-                initial_payload = validated_state.dict()
-                
-            logger.info(f"Executing agent pipeline for thread {thread_id}...")
-            
-            # 3. Передаем именно СЛОВАРЬ
-            await agent_pipeline.ainvoke(initial_payload, config=config)
-            logger.info(f"Pipeline executed successfully for thread {thread_id}.")
-            
-        except Exception as e:
-            logger.exception(f"Critical exception occurred during pipeline execution for thread {thread_id}: {e}")
-
-    # Передаем выполнение в фоновый пул FastAPI (не блокирует Event Loop)
-    background_tasks.add_task(run_graph_async, str(project_id), payload.task)
-    
-    return PipelineResponse(project_id=project_id)
-
-
-@app.get(
-    "/api/v1/pipeline/status/{project_id}", 
-    summary="Получить статус выполнения",
-    tags=["Pipeline"]
-)
-async def get_pipeline_status(
-    project_id: uuid.UUID = Path(..., description="UUID запущенного проекта")
-):
-    """
-    Возвращает текущую позицию (next_step) графа и накопленные данные из состояния (`ProjectState`).
-    """
-    config = {"configurable": {"thread_id": str(project_id)}}
-    
+    cleanup_expired_projects()
     try:
-        state = await agent_pipeline.aget_state(config)
-    except Exception as e:
-        logger.error(f"Failed to fetch state for thread {project_id}: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Ошибка при обращении к хранилищу состояний"
-        )
-    
-    # Если в памяти нет чекпоинта по данному thread_id
-    if not state or not state.values:
-        logger.warning(f"State not found for project ID: {project_id}")
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, 
-            detail="Проект с таким ID не найден в системе или еще не инициализировался"
-        )
-        
-    return {
-        "project_id": project_id,
-        "is_completed": len(state.next) == 0,  # Если список следующих шагов пуст — граф завершился
-        "next_steps": state.next,  
-        "values": state.values    
-    }
+        check_user_quotas(owner)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+    raw_files: list[tuple[str, bytes]] = []
+    total_bytes = 0
+    for f in valid_files:
+        chunks: list[bytes] = []
+        while chunk := await f.read(65536):
+            total_bytes += len(chunk)
+            if total_bytes > MAX_PROJECT_UPLOAD_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Превышен суммарный лимит загрузки ({MAX_PROJECT_UPLOAD_BYTES // (1024 * 1024)} МБ).",
+                )
+            chunks.append(chunk)
+        raw_files.append((f.filename or "file", b"".join(chunks)))
+
+    project_id = uuid.uuid4().hex
+    try:
+        file_metas = save_uploaded_files(project_id, raw_files)
+    except StorageError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    register_job(project_id, owner)
+    initial_state = create_initial_state(project_id, raw_input=clean_task, input_files=file_metas)
+    background_tasks.add_task(execute_pipeline, project_id, initial_state=initial_state)
+
+    return {"project_id": project_id, "status": "queued"}
+
+
+@app.post("/api/v1/pipeline/{project_id}/resume")
+async def resume_pipeline(
+    project_id: str,
+    body: ResumeRequest,
+    background_tasks: BackgroundTasks,
+    owner: str = Depends(require_user),
+) -> dict[str, str]:
+    if not is_job_owned_by(project_id, owner):
+        raise HTTPException(status_code=403, detail="Нет доступа к указанному проекту.")
+
+    status_view = await get_pipeline_status_view(project_id)
+    if status_view is None:
+        raise HTTPException(status_code=404, detail="Проект не найден.")
+    if status_view["pipeline_status"] != "WAITING_USER":
+        raise HTTPException(status_code=409, detail="Проект не ожидает ответа пользователя.")
+
+    background_tasks.add_task(execute_pipeline, project_id, resume_clarification=body.answer)
+    return {"project_id": project_id, "status": "resumed"}
+
+
+@app.get("/api/v1/pipeline/status/{project_id}")
+async def pipeline_status(
+    project_id: str,
+    owner: str = Depends(require_user),
+) -> dict[str, object]:
+    if not is_job_owned_by(project_id, owner):
+        raise HTTPException(status_code=403, detail="Нет доступа к указанному проекту.")
+
+    status_view = await get_pipeline_status_view(project_id)
+    if status_view is None:
+        raise HTTPException(status_code=404, detail="Проект не найден.")
+    return status_view
+
+
+@app.get("/api/v1/pipeline/file/{project_id}/{filename}")
+async def download_file(
+    project_id: str,
+    filename: str,
+    owner: str = Depends(require_user),
+) -> FileResponse:
+    if not is_job_owned_by(project_id, owner):
+        raise HTTPException(status_code=403, detail="Нет доступа к указанному проекту.")
+
+    try:
+        file_path = resolve_output_file(project_id, filename)
+    except (StorageError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    return FileResponse(path=str(file_path), filename=file_path.name)

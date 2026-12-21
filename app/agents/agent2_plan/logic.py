@@ -1,291 +1,195 @@
-# Код Агента 2
-"""
-### Агент 2 («Архитектор») — узел LangGraph
-
-Читает `state.project_passport` (его пишет А1), составляет план аналитического реферата
-и записывает его в `state.task_specifications`.
-
-* А3 берёт из плана `deliverables[*].compute_tasks`;
-* А4 берёт `deliverables[*].document`;
-* А5 берёт `qa_checks`, `warnings` и `errors`.
-
-Агент НИКОГДА не бросает исключения в граф: любой сбой превращается в статус FAIL
-и понятное описание в `task_specifications["errors"]`. Подробности — в CONTRACT.md.
-"""
+from __future__ import annotations
 
 import json
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from langchain_core.exceptions import OutputParserException
 from pydantic import ValidationError
 
-from app.agents.agent2_plan.prompts import FIX_REQUEST_TEMPLATE, SYSTEM_PROMPT
-from app.agents.agent2_plan.schemas import REQUESTED_PASSPORT_FIELDS, Agent2Plan, ProjectPassport
+from app.agents.agent2_plan.prompts import AGENT2_SYSTEM_PROMPT, FIX_REQUEST_TEMPLATE
+from app.agents.agent2_plan.schemas import Agent2Plan
 from app.agents.agent2_plan.validation import find_problems, repair_plan
 from app.config import get_logger
-from app.core.state import ProjectState
-from app.services.llm import LLMConfigError, get_llm
+from app.core.state import PassportSchema, ProjectState
+from app.services.llm import ask_structured
+from app.services.untrusted import UNTRUSTED_RULE, wrap_untrusted
 
-logger = get_logger("Agent2_Plan")
+logger = get_logger("Agent2")
 
-# --------------------------------------------------------------------------- #
-# Параметры. Их нужно подобрать на практике (см. процесс.txt).
-# --------------------------------------------------------------------------- #
+EXPECTED_STATUS = "PLAN"
+NEXT_STATUS = "COMPUTE"
+FAILED_STATUS = "FAIL"
+MAX_SELF_FIXES = 2
 
-PLANNER_MODEL: Optional[str] = None  # None — взять settings.GEMINI_MODEL; можно указать другую модель только для А2
-PLANNER_TEMPERATURE = 0.2
-PLANNER_MAX_OUTPUT_TOKENS = 8192  # план длинный: стандартных 1024 токенов из config.py не хватит
-MAX_SELF_FIXES = 2  # сколько раз модель может переделать план. Не путать с loop_count из QA
-MAX_FEEDBACK_TOKENS = 1500  # лимит на замечания А5 в промпте (в токенах, а не в символах)
-CHARS_PER_TOKEN = 3  # грубая оценка для русского текста и JSON
-
-# Статусы такие же, как в коде А1 и main.py (заглавными буквами)
-STATUS_PLAN = "PLAN"  # при этом статусе работает А2 (его ставит А1)
-STATUS_COMPUTE = "COMPUTE"  # статус после успешной работы А2
-STATUS_FAIL = "FAIL"  # критическая ошибка
-
-PARSE_ERRORS = (ValidationError, OutputParserException)  # модель вернула мусор вместо схемы
+Planner = Callable[[List[Tuple[str, str]]], Any]
 
 
-class ErrorCode:
-    """Коды ошибок: по ним А5 и интерфейс понимают, что произошло."""
+def _default_planner() -> Planner:
+    async def _call(messages: List[Tuple[str, str]]) -> Agent2Plan:
+        return await ask_structured(Agent2Plan, messages, temperature=0.1)
 
-    UPSTREAM_FAILED = "UPSTREAM_FAILED"  # А1 уже завершился ошибкой
-    WRONG_STATUS = "WRONG_STATUS"
-    NO_PASSPORT = "NO_PASSPORT"
-    INVALID_PASSPORT = "INVALID_PASSPORT"
-    LLM_CONFIG = "LLM_CONFIG"  # не настроен ключ API
-    PLAN_INVALID = "PLAN_INVALID"  # модель так и не составила корректный план
-    UNEXPECTED_ERROR = "UNEXPECTED_ERROR"  # сеть, лимиты API и прочие сбои
+    return _call
 
 
-# --------------------------------------------------------------------------- #
-# Формирование результата для графа
-# --------------------------------------------------------------------------- #
-
-
-def _failure_patch(code: str, errors: List[str]) -> Dict[str, Any]:
-    """### Description
-    Результат при ошибке: статус FAIL и описание ошибок в `task_specifications`,
-    где их увидят А5 и пользователь.
-    ### Args
-    * `code` (str): код ошибки из `ErrorCode`.
-    * `errors` (List[str]): первое сообщение понятно пользователю, остальные — подробности.
-    ### Returns
-    * `Dict[str, Any]`: изменения для `ProjectState`.
-    """
-    logger.error(f"Агент 2 завершился с ошибкой {code}: {errors}")
+def _failure_patch(code: str, message: str, warnings: Optional[List[str]] = None) -> Dict[str, Any]:
     return {
-        "status": STATUS_FAIL,
-        "task_specifications": {"ok": False, "error_code": code, "errors": errors, "warnings": []},
+        "status": FAILED_STATUS,
+        "error": f"[{code}] {message}",
+        "task_specifications": {
+            "ok": False,
+            "error_code": code,
+            "error": message,
+            "warnings": warnings or [],
+            "deliverables": [],
+        },
     }
-
-
-def _success_patch(plan: Agent2Plan, extra_warnings: List[str]) -> Dict[str, Any]:
-    """### Description
-    Результат при успехе: план и статус COMPUTE.
-    ### Args
-    * `plan` (Agent2Plan): готовый проверенный план.
-    * `extra_warnings` (List[str]): предупреждения, найденные кодом (правки плана, пустые поля паспорта).
-    ### Returns
-    * `Dict[str, Any]`: изменения для `ProjectState`.
-    """
-    specs = plan.model_dump()
-    specs["warnings"] = list(dict.fromkeys(plan.warnings + extra_warnings))  # без повторов, порядок сохраняется
-    logger.info(f"Агент 2: ТЗ создано, документов: {len(plan.deliverables)}, предупреждений: {len(specs['warnings'])}")
-    return {
-        "status": STATUS_COMPUTE,
-        "task_specifications": {"ok": True, "error_code": None, "errors": [], **specs},
-    }
-
-
-# --------------------------------------------------------------------------- #
-# Проверка входа и подготовка запроса к модели
-# --------------------------------------------------------------------------- #
 
 
 def _check_state(state: ProjectState) -> Optional[Dict[str, Any]]:
-    """### Description
-    Проверяет, можно ли работать: статус, наличие паспорта.
-    ### Args
-    * `state` (ProjectState): состояние проекта.
-    ### Returns
-    * `Optional[Dict[str, Any]]`: результат-ошибка, если работать нельзя, иначе `None`.
-    """
-    status = str(state.status).upper()
-    if status == STATUS_FAIL:
+    if state.status == FAILED_STATUS or state.error:
         return _failure_patch(
-            ErrorCode.UPSTREAM_FAILED, ["Анализ исходных данных не удался, поэтому план не составлялся."]
+            "UPSTREAM_FAILED",
+            state.error or "Предыдущий шаг завершился с ошибкой.",
         )
-    if status != STATUS_PLAN:
+
+    if state.status != EXPECTED_STATUS:
         return _failure_patch(
-            ErrorCode.WRONG_STATUS, [f"Агент 2 запускается при статусе {STATUS_PLAN}, а сейчас {state.status!r}."]
+            "WRONG_STATUS",
+            f"Агент 2 ожидает status='{EXPECTED_STATUS}', получено '{state.status}'.",
         )
+
     if not state.project_passport:
-        return _failure_patch(ErrorCode.NO_PASSPORT, ["Агент 1 не передал паспорт проекта."])
+        return _failure_patch(
+            "NO_PASSPORT",
+            "В состоянии нет project_passport — Агент 1 не передал данные.",
+        )
+
     return None
 
 
-def _passport_warnings(passport: ProjectPassport) -> List[str]:
-    """Предупреждения о полях паспорта, которые А2 запросил у А1, но не получил."""
-    return [
-        f"В паспорте нет поля '{name}' ({reason}): план составлен без него."
-        for name, reason in REQUESTED_PASSPORT_FIELDS.items()
-        if not getattr(passport, name)
-    ]
+def _passport_warnings(passport: PassportSchema) -> List[str]:
+    warnings: List[str] = []
+    if not passport.topic.strip():
+        warnings.append("В паспорте не заполнена тема (topic).")
+    if not passport.research_questions:
+        warnings.append("В паспорте нет исследовательских вопросов (research_questions).")
+    if not passport.key_entities:
+        warnings.append("В паспорте не выделены ключевые сущности (key_entities).")
+    return warnings
 
 
-def _estimate_tokens(text: str) -> int:
-    """Приблизительное число токенов в тексте (точный подсчёт требует обращения к API)."""
-    return len(text) // CHARS_PER_TOKEN + 1
+def _build_messages(state: ProjectState, passport: PassportSchema) -> List[Tuple[str, str]]:
+    system_prompt = f"{AGENT2_SYSTEM_PROMPT}\n\n{UNTRUSTED_RULE}"
 
+    passport_json = json.dumps(passport.model_dump(), ensure_ascii=False, indent=2)
+    safe_raw = wrap_untrusted(state.raw_input or "(Текстовый комментарий не задан, см. файлы в паспорте)")
 
-def _build_feedback_text(state: ProjectState) -> str:
-    """### Description
-    Готовит текст для повторного запуска после проверки качества: прошлый план и замечания А5 к плану.
-    Лог фильтруется средствами Python (записи с `target_agent == "A2"`) и обрезается по токенам
-    целыми записями, чтобы не ломать JSON. Работает, когда в состоянии появится поле `qa_log` (список записей).
-    ### Args
-    * `state` (ProjectState): состояние проекта.
-    ### Returns
-    * `str`: текст для промпта или пустая строка, если замечаний нет.
-    """
-    qa_log = getattr(state, "qa_log", None) or []
-    records = [item for item in qa_log if isinstance(item, dict) and item.get("target_agent") == "A2"]
-    if not records or not state.task_specifications:
-        return ""
+    extras: List[str] = []
+    if state.user_clarifications:
+        clar_text = "\n".join(f"- {c}" for c in state.user_clarifications)
+        extras.append("Дополнительные уточнения от пользователя:\n" + wrap_untrusted(clar_text))
 
-    while records and _estimate_tokens(json.dumps(records, ensure_ascii=False)) > MAX_FEEDBACK_TOKENS:
-        records.pop(0)  # выбрасываем самые старые записи целиком
-    if not records:
-        logger.warning("Замечания А5 не влезли в лимит токенов и не будут учтены")
-        return ""
+    if passport.table_schemas:
+        tables_desc: List[str] = []
+        for t in passport.table_schemas:
+            cols = ", ".join(f"{c} ({t.column_types.get(c, 'text')})" for c in t.columns)
+            tables_desc.append(
+                f"- Таблица `{t.table_name}` (файл {t.source_file}, строк: {t.row_count}): колонки [{cols}]"
+            )
+        extras.append(
+            "Доступные таблицы в проектной SQLite-базе (используй их имена и колонки в compute_tasks):\n"
+            + "\n".join(tables_desc)
+        )
 
-    return (
-        "\n\nЭто ПОВТОРНЫЙ запуск после проверки качества.\n"
-        f"Предыдущий план:\n{json.dumps(state.task_specifications, ensure_ascii=False)}\n\n"
-        f"Замечания А5 к плану (исправь их):\n{json.dumps(records, ensure_ascii=False)}"
+    if passport.verified_sources:
+        src_lines = [
+            f"- {s.url} -> статус: {s.trust_level} ({s.reason})"
+            for s in passport.verified_sources
+        ]
+        extras.append("Результаты проверки ссылок на достоверность:\n" + "\n".join(src_lines))
+
+    extras_block = ("\n\n" + "\n\n".join(extras)) if extras else ""
+
+    user_prompt = (
+        "Паспорт проекта от Агента 1:\n"
+        f"{passport_json}\n\n"
+        "Исходный запрос пользователя:\n"
+        f"{safe_raw}"
+        f"{extras_block}\n\n"
+        "Сформируй строго валидный Agent2Plan для одного итогового документа."
     )
-
-
-def _build_messages(state: ProjectState) -> List[Tuple[str, str]]:
-    """Собирает сообщения для модели: системный промпт и паспорт проекта (целиком, как JSON)."""
-    passport_json = json.dumps(state.project_passport, ensure_ascii=False, indent=2)
-    human_text = f"Паспорт проекта (JSON):\n{passport_json}{_build_feedback_text(state)}"
-    return [("system", SYSTEM_PROMPT), ("human", human_text)]
-
-
-# --------------------------------------------------------------------------- #
-# Обращение к модели с самоисправлением
-# --------------------------------------------------------------------------- #
+    return [("system", system_prompt), ("human", user_prompt)]
 
 
 async def _plan_with_self_fixes(
-    planner: Any, messages: List[Tuple[str, str]]
+    planner: Planner,
+    base_messages: List[Tuple[str, str]],
 ) -> Tuple[Optional[Agent2Plan], List[str], List[str]]:
-    """### Description
-    Просит модель составить план. Если в плане остались проблемы, возвращает их модели на исправление
-    (не больше `MAX_SELF_FIXES` раз). Что можно починить кодом, чинится сразу, без обращения к модели.
-    ### Args
-    * `planner` (Any): модель со `with_structured_output(Agent2Plan)`.
-    * `messages` (List[Tuple[str, str]]): сообщения для модели (дополняются на месте).
-    ### Returns
-    * `Tuple[Optional[Agent2Plan], List[str], List[str]]`: план (или `None`), предупреждения об автоправках,
-      оставшиеся проблемы.
-    """
-    problems: List[str] = []
-    for attempt in range(1, MAX_SELF_FIXES + 2):
-        plan: Optional[Agent2Plan] = None
-        try:
-            result = await planner.ainvoke(messages)
-        except PARSE_ERRORS as exc:
-            problems = [f"Ответ не удалось разобрать по схеме: {str(exc)[:500]}"]
-        else:
-            if isinstance(result, Agent2Plan):
-                plan = result
-                repair_warnings = repair_plan(plan)
-                problems = find_problems(plan)
-                if not problems:
-                    return plan, repair_warnings, []
-            else:
-                problems = ["Модель не вернула план в нужной структуре."]
+    messages = list(base_messages)
+    last_problems: List[str] = []
+    collected_warnings: List[str] = []
 
-        logger.warning(f"Попытка {attempt}: проблем в плане — {len(problems)}")
-        fix_request = FIX_REQUEST_TEMPLATE.format(problems="\n- ".join(problems))
-        if plan is not None:
-            messages.append(("ai", plan.model_dump_json()))
-            messages.append(("human", fix_request))
-        else:  # ответа нет: дописываем просьбу к последнему сообщению, чтобы роли не повторялись подряд
-            role, text = messages[-1]
-            messages[-1] = (role, f"{text}\n\n{fix_request}")
-    return None, [], problems
+    for attempt in range(MAX_SELF_FIXES + 1):
+        plan = await planner(messages)
+        if not isinstance(plan, Agent2Plan):
+            plan = Agent2Plan.model_validate(plan)
+
+        repair_warnings = repair_plan(plan)
+        fixed_plan = plan
+        collected_warnings.extend(repair_warnings)
+
+        problems = find_problems(fixed_plan)
+        if not problems:
+            return fixed_plan, collected_warnings, []
+
+        last_problems = problems
+        if attempt < MAX_SELF_FIXES:
+            problems_bullet = "\n".join(f"- {p}" for p in problems)
+            fix_msg = FIX_REQUEST_TEMPLATE.format(problems=problems_bullet)
+            messages.append(("human", fix_msg))
+
+    return None, collected_warnings, last_problems
 
 
-# --------------------------------------------------------------------------- #
-# Узел LangGraph
-# --------------------------------------------------------------------------- #
-
-
-def get_planner() -> Any:
-    """### Description
-    Создаёт модель, которая сразу возвращает объект `Agent2Plan`, а не текст с JSON внутри.
-    ### Returns
-    * `Any`: runnable LangChain.
-    ### Raises
-    * `LLMConfigError`: если не настроен ключ API.
-    """
-    llm = get_llm(model=PLANNER_MODEL, temperature=PLANNER_TEMPERATURE, max_output_tokens=PLANNER_MAX_OUTPUT_TOKENS)
-    return llm.with_structured_output(Agent2Plan)
-
-
-async def plan_project(state: ProjectState, planner_factory: Callable[[], Any]) -> Dict[str, Any]:
-    """### Description
-    Ядро агента. Отделено от `run_agent_2`, чтобы в тестах подставлять модель-заглушку.
-    ### Args
-    * `state` (ProjectState): состояние проекта (нужны `status` и `project_passport`).
-    * `planner_factory` (Callable): функция, создающая модель (в тестах — заглушку).
-    ### Returns
-    * `Dict[str, Any]`: изменения для `ProjectState`: `status` и `task_specifications`.
-    """
-    logger.info(f"Агент 2 запущен для проекта {state.project_id}")
-
-    early_failure = _check_state(state)
-    if early_failure:
-        return early_failure
+async def plan_project(
+    state: ProjectState,
+    planner_factory: Callable[[], Planner] = _default_planner,
+) -> Dict[str, Any]:
+    bad_state = _check_state(state)
+    if bad_state is not None:
+        return bad_state
 
     try:
-        passport = ProjectPassport.model_validate(state.project_passport)
+        passport = PassportSchema.model_validate(state.project_passport)
     except ValidationError as exc:
-        logger.debug(f"Паспорт не прошёл проверку: {exc}")
-        return _failure_patch(ErrorCode.INVALID_PASSPORT, ["Паспорт проекта от Агента 1 имеет неверный формат."])
+        return _failure_patch("INVALID_PASSPORT", f"Некорректный формат паспорта: {exc}")
+
+    warnings = _passport_warnings(passport)
+    messages = _build_messages(state, passport)
+    planner = planner_factory()
 
     try:
-        planner = planner_factory()
-    except LLMConfigError as exc:
-        logger.error(f"Модель не настроена: {exc}")
-        return _failure_patch(ErrorCode.LLM_CONFIG, ["Сервис языковой модели не настроен. Обратитесь к администратору."])
-
-    try:
-        messages = _build_messages(state)
         plan, repair_warnings, problems = await _plan_with_self_fixes(planner, messages)
-    except Exception:  # сеть, лимиты API, неверный ключ: граф падать не должен
-        logger.exception("Агент 2: сбой при составлении плана")
+    except Exception as exc:
+        logger.exception("Агент 2 завершился с ошибкой при обращении к модели.")
+        return _failure_patch("LLM_ERROR", str(exc), warnings)
+
+    all_warnings = [*warnings, *repair_warnings]
+    if plan is None:
         return _failure_patch(
-            ErrorCode.UNEXPECTED_ERROR, ["Не удалось составить план из-за сбоя сервиса. Повторите запрос позже."]
+            "INVALID_PLAN",
+            "Не удалось получить валидный план: " + "; ".join(problems),
+            all_warnings,
         )
 
-    if plan is None:
-        return _failure_patch(ErrorCode.PLAN_INVALID, ["Не удалось составить корректный план проекта.", *problems])
+    plan_dict = plan.model_dump()
+    plan_dict["ok"] = True
+    plan_dict["warnings"] = [*plan_dict.get("warnings", []), *all_warnings]
 
-    return _success_patch(plan, _passport_warnings(passport) + repair_warnings)
+    return {
+        "status": NEXT_STATUS,
+        "task_specifications": plan_dict,
+    }
 
 
 async def run_agent_2(state: ProjectState) -> Dict[str, Any]:
-    """### Description
-    Агент 2 (Архитектор): точка входа для LangGraph, `workflow.add_node("agent_2", run_agent_2)`.
-    ### Args
-    * `state` (ProjectState): текущее единое состояние проекта.
-    ### Returns
-    * `Dict[str, Any]`: `status` (COMPUTE или FAIL) и `task_specifications` (план или описание ошибки).
-    """
-    return await plan_project(state, get_planner)
+    return await plan_project(state)
